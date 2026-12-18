@@ -13,12 +13,15 @@ use futures::StreamExt;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::{
   dns::{Addrs, Name, Resolve, Resolving},
-  header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE},
+  header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, LOCATION},
   redirect, Client,
 };
 use url::Url;
 
-use crate::guard::{self, Blocked, NetworkPolicy};
+use crate::{
+  guard::{self, Blocked, NetworkPolicy},
+  web_bot_auth::{is_signature_header, WebBotAuth},
+};
 
 /// Looks like a browser to naive checks, and names itself so a site owner can
 /// find and block it.
@@ -166,6 +169,7 @@ pub struct Fetcher {
   direct: Client,
   proxies: Arc<Matcher>,
   policy: NetworkPolicy,
+  web_bot_auth: Option<Arc<WebBotAuth>>,
 }
 
 #[derive(Default, Clone)]
@@ -199,20 +203,12 @@ fn build_client(
   proxy_mode: ProxyMode,
   pooled: bool,
 ) -> Result<Client, String> {
-  let redirect_policy = redirect::Policy::custom(move |attempt| {
-    if attempt.previous().len() >= MAX_REDIRECTS {
-      return attempt.error(Blocked(format!("more than {MAX_REDIRECTS} redirects")));
-    }
-    match guard::check_url(attempt.url(), policy) {
-      Ok(()) => attempt.follow(),
-      Err(e) => attempt.error(e),
-    }
-  });
-
+  // Redirects are followed hop-by-hop in `fetch_once` so each hop is checked
+  // against the network policy and freshly signed for its target `@authority`.
   let mut builder = Client::builder()
     .user_agent(user_agent.unwrap_or(USER_AGENT))
     .default_headers(default_headers())
-    .redirect(redirect_policy)
+    .redirect(redirect::Policy::none())
     .dns_resolver(Arc::new(GuardedResolver { policy }))
     .connect_timeout(Duration::from_secs(10))
     .tcp_nodelay(true);
@@ -261,6 +257,14 @@ fn is_recovered(res: &FetchResult) -> bool {
 
 impl Fetcher {
   pub fn new(policy: NetworkPolicy, user_agent: Option<&str>) -> Result<Self, String> {
+    Self::with_web_bot_auth(policy, user_agent, None)
+  }
+
+  pub fn with_web_bot_auth(
+    policy: NetworkPolicy,
+    user_agent: Option<&str>,
+    web_bot_auth: Option<Arc<WebBotAuth>>,
+  ) -> Result<Self, String> {
     let client = build_client(policy, user_agent, ProxyMode::Env, true)?;
     let fresh_proxy = build_client(policy, user_agent, ProxyMode::Env, false)?;
     let direct = build_client(policy, user_agent, ProxyMode::Direct, true)?;
@@ -270,6 +274,7 @@ impl Fetcher {
       direct,
       proxies: Arc::new(Matcher::from_env()),
       policy,
+      web_bot_auth,
     })
   }
 
@@ -302,6 +307,7 @@ impl Fetcher {
           direct,
           proxies: Arc::new(proxies),
           policy,
+          web_bot_auth: None,
         })
       }
       None => Ok(Self {
@@ -310,6 +316,7 @@ impl Fetcher {
         direct,
         proxies: Arc::new(Matcher::builder().build()),
         policy,
+        web_bot_auth: None,
       }),
     }
   }
@@ -384,50 +391,99 @@ impl Fetcher {
     opts: &FetchOptions,
     timeout: Duration,
   ) -> Result<FetchResult, FetchError> {
-    guard::check_url(url, self.policy).map_err(|e| FetchError::Blocked(e.0))?;
+    let deadline = Instant::now() + timeout;
+    let initial_origin = url.origin();
+    let mut current = url.clone();
 
-    let mut req = client.get(url.clone()).timeout(timeout);
-    for (k, v) in &opts.headers {
-      if let (Ok(name), Ok(value)) = (
-        HeaderName::from_bytes(k.as_bytes()),
-        HeaderValue::from_str(v),
-      ) {
-        req = req.header(name, value);
+    for hop in 0..=MAX_REDIRECTS {
+      guard::check_url(&current, self.policy).map_err(|e| FetchError::Blocked(e.0))?;
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      if remaining.is_zero() {
+        return Err(FetchError::Timeout);
       }
+
+      let cross_origin = current.origin() != initial_origin;
+      let mut req = client.get(current.clone()).timeout(remaining);
+      for (k, v) in &opts.headers {
+        if self.web_bot_auth.is_some() && is_signature_header(k) {
+          continue;
+        }
+        if cross_origin
+          && (k.eq_ignore_ascii_case("authorization")
+            || k.eq_ignore_ascii_case("cookie")
+            || k.eq_ignore_ascii_case("proxy-authorization"))
+        {
+          continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+          HeaderName::from_bytes(k.as_bytes()),
+          HeaderValue::from_str(v),
+        ) {
+          req = req.header(name, value);
+        }
+      }
+      if let Some(auth) = &self.web_bot_auth {
+        let signed = auth.headers_for_url(&current).map_err(FetchError::Network)?;
+        for (name, value) in signed {
+          let header_name = HeaderName::from_static(name);
+          let header_value = HeaderValue::from_str(&value)
+            .map_err(|e| FetchError::Network(format!("invalid signature header: {e}")))?;
+          req = req.header(header_name, header_value);
+        }
+      }
+
+      let resp = req.send().await.map_err(classify)?;
+      let status = resp.status().as_u16();
+      let headers = resp.headers().clone();
+
+      if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if let Some(location) = headers.get(LOCATION).and_then(|v| v.to_str().ok()) {
+          if hop == MAX_REDIRECTS {
+            return Err(FetchError::Blocked(format!(
+              "more than {MAX_REDIRECTS} redirects"
+            )));
+          }
+          current = current
+            .join(location)
+            .map_err(|e| FetchError::Network(format!("invalid redirect location: {e}")))?;
+          continue;
+        }
+      }
+
+      let final_url = resp.url().clone();
+      let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+      if let Some(len) = resp.content_length() {
+        if len as usize > MAX_BODY_BYTES {
+          return Err(FetchError::TooLarge);
+        }
+      }
+
+      let mut buf = BytesMut::with_capacity(resp.content_length().unwrap_or(64 * 1024) as usize);
+      let mut stream = resp.bytes_stream();
+      while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(classify)?;
+        if buf.len() + chunk.len() > MAX_BODY_BYTES {
+          return Err(FetchError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+      }
+
+      return Ok(FetchResult {
+        status,
+        final_url,
+        content_type,
+        body: buf.freeze(),
+        headers,
+      });
     }
 
-    let resp = req.send().await.map_err(classify)?;
-    let status = resp.status().as_u16();
-    let final_url = resp.url().clone();
-    let headers = resp.headers().clone();
-    let content_type = headers
-      .get(CONTENT_TYPE)
-      .and_then(|v| v.to_str().ok())
-      .map(str::to_string);
-
-    if let Some(len) = resp.content_length() {
-      if len as usize > MAX_BODY_BYTES {
-        return Err(FetchError::TooLarge);
-      }
-    }
-
-    let mut buf = BytesMut::with_capacity(resp.content_length().unwrap_or(64 * 1024) as usize);
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-      let chunk = chunk.map_err(classify)?;
-      if buf.len() + chunk.len() > MAX_BODY_BYTES {
-        return Err(FetchError::TooLarge);
-      }
-      buf.extend_from_slice(&chunk);
-    }
-
-    Ok(FetchResult {
-      status,
-      final_url,
-      content_type,
-      body: buf.freeze(),
-      headers,
-    })
+    Err(FetchError::Blocked(format!(
+      "more than {MAX_REDIRECTS} redirects"
+    )))
   }
 }
 
@@ -666,5 +722,94 @@ mod tests {
 
     assert_eq!(res.status, 429);
     assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+  }
+
+  fn parse_http_request_headers(raw: &str) -> Vec<(String, String)> {
+    raw
+      .split("\r\n")
+      .skip(1)
+      .take_while(|line| !line.is_empty())
+      .filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        Some((name.trim().to_string(), value.trim().to_string()))
+      })
+      .collect()
+  }
+
+  #[tokio::test]
+  async fn signs_each_redirect_hop_for_its_target_authority() {
+    use std::sync::Mutex;
+    let captured_hop1 = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let captured_hop2 = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+
+    let hop2_store = Arc::clone(&captured_hop2);
+    let (target_url, _, _) = spawn_http_server(move |_, req| {
+      *hop2_store.lock().unwrap() = parse_http_request_headers(req);
+      http_response("200 OK", "text/html", "<html><body><h1>Final</h1></body></html>")
+    })
+    .await;
+
+    let hop1_store = Arc::clone(&captured_hop1);
+    let redirect_location = format!("{target_url}/final");
+    let (start_url, _, _) = spawn_http_server(move |_, req| {
+      *hop1_store.lock().unwrap() = parse_http_request_headers(req);
+      format!("HTTP/1.1 302 Found\r\nLocation: {redirect_location}\r\nContent-Length: 0\r\n\r\n")
+    })
+    .await;
+
+    let auth = Arc::new(
+      WebBotAuth::new(
+        "https://api.chatseo.app",
+        crate::web_bot_auth::tests::TEST_PRIVATE_JWK,
+      )
+      .unwrap(),
+    );
+    let fetcher =
+      Fetcher::with_web_bot_auth(NetworkPolicy::AllowPrivate, None, Some(auth)).unwrap();
+
+    let mut headers = HashMap::new();
+    headers.insert("Signature".into(), "sig1=:stale:".into());
+    headers.insert("Authorization".into(), "Bearer secret".into());
+    let start = Url::parse(&format!("{start_url}/start")).unwrap();
+    let target = Url::parse(&format!("{target_url}/final")).unwrap();
+
+    let res = fetcher
+      .fetch(
+        &start,
+        &FetchOptions {
+          headers,
+          timeout: Some(Duration::from_secs(5)),
+        },
+      )
+      .await
+      .unwrap();
+
+    assert_eq!(res.status, 200);
+    assert_eq!(res.final_url, target);
+
+    let h1 = captured_hop1.lock().unwrap().clone();
+    let h2 = captured_hop2.lock().unwrap().clone();
+    let sig1 = crate::web_bot_auth::tests::verify_request_headers(&start, &h1);
+    let sig2 = crate::web_bot_auth::tests::verify_request_headers(&target, &h2);
+    assert_ne!(sig1, "sig1=:stale:");
+    assert_ne!(sig1, sig2);
+    assert!(h1
+      .iter()
+      .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer secret"));
+    assert!(!h2
+      .iter()
+      .any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+  }
+
+  #[tokio::test]
+  async fn enforces_redirect_limit() {
+    let (loop_url, _, _) = spawn_http_server(|_, _| {
+      "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n".to_string()
+    })
+    .await;
+    let fetcher = Fetcher::new(NetworkPolicy::AllowPrivate, None).unwrap();
+    let url = Url::parse(&format!("{loop_url}/loop")).unwrap();
+    let res = fetcher.fetch(&url, &FetchOptions::default()).await;
+    assert!(matches!(res, Err(FetchError::Blocked(msg)) if msg.contains("redirects")));
   }
 }

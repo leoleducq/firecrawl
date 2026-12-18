@@ -12,6 +12,7 @@ use crate::{
   guard::NetworkPolicy,
   html::{self, TransformHtmlOptions},
   markdown,
+  web_bot_auth::WebBotAuth,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,6 +144,7 @@ pub struct EngineConfig {
   pub policy: NetworkPolicy,
   pub user_agent: Option<String>,
   pub browser: BrowserMode,
+  pub web_bot_auth: Option<Arc<WebBotAuth>>,
 }
 
 pub struct Engine {
@@ -259,10 +261,10 @@ impl Engine {
       .unwrap_or_else(|| crate::fetch::USER_AGENT.to_string());
     let browser = match cfg.browser {
       BrowserMode::Never => None,
-      _ => BrowserPool::new(cfg.policy, &user_agent, 6),
+      _ => BrowserPool::with_web_bot_auth(cfg.policy, &user_agent, 6, cfg.web_bot_auth.clone()),
     };
     Ok(Self {
-      fetcher: Fetcher::new(cfg.policy, cfg.user_agent.as_deref())?,
+      fetcher: Fetcher::with_web_bot_auth(cfg.policy, cfg.user_agent.as_deref(), cfg.web_bot_auth)?,
       browser,
       browser_mode: cfg.browser,
       in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -609,6 +611,11 @@ impl Engine {
       .browser
       .as_ref()
       .ok_or_else(|| ScrapeError::new(501, "NO_BROWSER", "No Chrome was found on this machine."))?;
+    let user_agent = opts
+      .headers
+      .iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+      .map(|(_, value)| value.as_str());
     let accept_language = opts
       .headers
       .iter()
@@ -617,6 +624,7 @@ impl Engine {
     let rendered = browser
       .render(
         requested,
+        user_agent,
         accept_language,
         wait_for,
         timeout.max(Duration::from_secs(10)),

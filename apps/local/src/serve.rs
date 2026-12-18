@@ -821,6 +821,7 @@ mod tests {
         policy: crate::guard::NetworkPolicy::PublicOnly,
         user_agent: None,
         browser: crate::scrape::BrowserMode::Never,
+        web_bot_auth: None,
       })
       .unwrap(),
     );
@@ -867,6 +868,7 @@ mod tests {
         policy: crate::guard::NetworkPolicy::AllowPrivate,
         user_agent: None,
         browser: mode,
+        web_bot_auth: None,
       })
       .unwrap(),
     );

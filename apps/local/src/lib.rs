@@ -42,3 +42,4 @@ pub mod mem;
 pub mod netguard;
 pub mod scrape;
 pub mod serve;
+pub mod web_bot_auth;

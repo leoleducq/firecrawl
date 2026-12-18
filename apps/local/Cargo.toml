@@ -67,6 +67,8 @@ mimalloc = "0.1.52"
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 sha2 = "0.10"
 getrandom = "0.3"
+web-bot-auth = "0.9.0"
+indexmap = "2"
 
 [profile.release]
 lto = "fat"
