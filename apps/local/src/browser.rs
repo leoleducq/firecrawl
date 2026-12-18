@@ -12,9 +12,15 @@ use std::{
 
 use chromiumoxide::{
   browser::{Browser, BrowserConfig},
-  cdp::browser_protocol::network::{
-    EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, Headers, ResourceType,
-    SetExtraHttpHeadersParams,
+  cdp::browser_protocol::{
+    fetch::{
+      ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused,
+      FailRequestParams, HeaderEntry, RequestPattern,
+    },
+    network::{
+      ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, Headers,
+      ResourceType, SetExtraHttpHeadersParams,
+    },
   },
   page::ScreenshotParams,
 };
@@ -22,7 +28,10 @@ use futures::StreamExt;
 use tokio::sync::{oneshot, Mutex, Semaphore};
 use url::Url;
 
-use crate::guard::{self, NetworkPolicy};
+use crate::{
+  guard::{self, NetworkPolicy},
+  web_bot_auth::{is_signature_header, WebBotAuth},
+};
 
 const CALLER_GONE: &str = "the caller stopped waiting for the page";
 
@@ -222,6 +231,7 @@ pub struct BrowserPool {
   chrome: PathBuf,
   policy: NetworkPolicy,
   user_agent: String,
+  web_bot_auth: Option<Arc<WebBotAuth>>,
   launched: Mutex<Option<Launched>>,
   pages: Semaphore,
 }
@@ -270,11 +280,21 @@ pub fn find_chrome() -> Option<PathBuf> {
 
 impl BrowserPool {
   pub fn new(policy: NetworkPolicy, user_agent: &str, max_pages: usize) -> Option<Arc<Self>> {
+    Self::with_web_bot_auth(policy, user_agent, max_pages, None)
+  }
+
+  pub fn with_web_bot_auth(
+    policy: NetworkPolicy,
+    user_agent: &str,
+    max_pages: usize,
+    web_bot_auth: Option<Arc<WebBotAuth>>,
+  ) -> Option<Arc<Self>> {
     let chrome = find_chrome()?;
     Some(Arc::new(Self {
       chrome,
       policy,
       user_agent: user_agent.to_string(),
+      web_bot_auth,
       launched: Mutex::new(None),
       pages: Semaphore::new(max_pages.max(1)),
     }))
@@ -306,6 +326,9 @@ impl BrowserPool {
       .window_size(1366, 900)
       .launch_timeout(Duration::from_secs(20))
       .request_timeout(Duration::from_secs(45))
+      // Keep service credentials and the signing key out of the Chromium process.
+      .env("WEB_BOT_AUTH_PRIVATE_JWK", "")
+      .env("FIRECRAWL_LOCAL_TOKEN", "")
       .args([
         "disable-gpu",
         "mute-audio",
@@ -345,6 +368,7 @@ impl BrowserPool {
   pub async fn render(
     self: &Arc<Self>,
     url: &Url,
+    user_agent: Option<&str>,
     accept_language: Option<&str>,
     wait_for: Duration,
     timeout: Duration,
@@ -355,11 +379,13 @@ impl BrowserPool {
     let (_caller, gone) = oneshot::channel::<()>();
     let pool = Arc::clone(self);
     let url = url.clone();
+    let user_agent = user_agent.map(str::to_owned);
     let accept_language = accept_language.map(str::to_owned);
     tokio::spawn(async move {
       pool
         .render_in_tab(
           &url,
+          user_agent.as_deref(),
           accept_language.as_deref(),
           wait_for,
           timeout,
@@ -375,6 +401,7 @@ impl BrowserPool {
   async fn render_in_tab(
     &self,
     url: &Url,
+    user_agent: Option<&str>,
     accept_language: Option<&str>,
     wait_for: Duration,
     timeout: Duration,
@@ -400,7 +427,10 @@ impl BrowserPool {
     };
 
     let result = tokio::select! {
-      r = tokio::time::timeout(timeout, self.drive(&page, url, accept_language, wait_for, screenshot)) => {
+      r = tokio::time::timeout(
+        timeout,
+        self.drive(&page, url, user_agent, accept_language, wait_for, screenshot),
+      ) => {
         r.unwrap_or_else(|_| Err("the page did not finish loading in time".to_string()))
       }
       _ = gone => Err(CALLER_GONE.to_string()),
@@ -413,12 +443,16 @@ impl BrowserPool {
     &self,
     page: &chromiumoxide::Page,
     url: &Url,
+    user_agent: Option<&str>,
     accept_language: Option<&str>,
     wait_for: Duration,
     screenshot: bool,
   ) -> Result<Rendered, String> {
+    let effective_ua = user_agent
+      .filter(|value| reqwest::header::HeaderValue::from_str(value).is_ok())
+      .unwrap_or(self.user_agent.as_str());
     page
-      .set_user_agent(self.user_agent.as_str())
+      .set_user_agent(effective_ua)
       .await
       .map_err(|e| format!("could not set the user agent: {e}"))?;
     if let Some(language) =
@@ -431,12 +465,19 @@ impl BrowserPool {
         .await
         .map_err(|e| format!("could not set Accept-Language: {e}"))?;
     }
+    let signer_task = match &self.web_bot_auth {
+      Some(auth) => Some(attach_web_bot_auth(page, Arc::clone(auth)).await?),
+      None => None,
+    };
     let _ = page.evaluate_on_new_document(NETWORK_TRACKER).await;
     let watch = NetWatch::start(page).await;
     let result = self
       .drive_watched(page, url, wait_for, screenshot, &watch)
       .await;
     watch.stop();
+    if let Some(task) = signer_task {
+      task.abort();
+    }
     result
   }
 
@@ -819,6 +860,73 @@ pub fn meta_refresh_target(raw_html: &str, base: &Url) -> Option<Url> {
   }
 }
 
+/// Pause each HTTP(S) request in Chrome (including redirects and subresources)
+/// and attach a fresh Web Bot Auth signature for its destination authority.
+async fn attach_web_bot_auth(
+  page: &chromiumoxide::Page,
+  auth: Arc<WebBotAuth>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+  let mut paused = page
+    .event_listener::<EventRequestPaused>()
+    .await
+    .map_err(|e| format!("could not listen for browser requests: {e}"))?;
+  let enable = FetchEnableParams::builder()
+    .pattern(RequestPattern::builder().url_pattern("https://*").build())
+    .pattern(RequestPattern::builder().url_pattern("http://*").build())
+    .build();
+  page
+    .execute(enable)
+    .await
+    .map_err(|e| format!("could not enable request signing in browser: {e}"))?;
+
+  let page = page.clone();
+  Ok(tokio::spawn(async move {
+    while let Some(event) = paused.next().await {
+      let page = page.clone();
+      let auth = Arc::clone(&auth);
+      tokio::spawn(async move {
+        let signed = Url::parse(&event.request.url)
+          .map_err(|e| e.to_string())
+          .and_then(|url| auth.headers_for_url(&url));
+        match signed {
+          Ok(sig_headers) => {
+            let mut entries = Vec::new();
+            if let Some(map) = event.request.headers.inner().as_object() {
+              for (name, value) in map {
+                if is_signature_header(name) {
+                  continue;
+                }
+                if let Some(v) = value.as_str() {
+                  entries.push(HeaderEntry::new(name.clone(), v.to_string()));
+                }
+              }
+            }
+            for (name, value) in sig_headers {
+              entries.push(HeaderEntry::new(name, value));
+            }
+            let Ok(params) = ContinueRequestParams::builder()
+              .request_id(event.request_id.clone())
+              .headers(entries)
+              .build()
+            else {
+              return;
+            };
+            let _ = page.execute(params).await;
+          }
+          Err(_) => {
+            let _ = page
+              .execute(FailRequestParams::new(
+                event.request_id.clone(),
+                ErrorReason::Failed,
+              ))
+              .await;
+          }
+        }
+      });
+    }
+  }))
+}
+
 /// Why Chrome did not start, in words someone can act on. Chrome's own
 /// message runs to several hundred characters of log line.
 fn chrome_start_error(chrome: &std::path::Path, detail: &str) -> String {
@@ -960,7 +1068,14 @@ mod tests {
     // One more render than there are tabs: the last one is still waiting for
     // a tab when its caller hangs up.
     for _ in 0..3 {
-      let render = pool.render(&url, None, Duration::ZERO, Duration::from_secs(60), false);
+      let render = pool.render(
+        &url,
+        None,
+        None,
+        Duration::ZERO,
+        Duration::from_secs(60),
+        false,
+      );
       assert!(tokio::time::timeout(Duration::from_secs(2), render)
         .await
         .is_err());
@@ -972,5 +1087,157 @@ mod tests {
     }
     assert_eq!(render_tabs(&pool).await, 0);
     pool.shutdown().await;
+  }
+
+  /// Needs a Chrome: `cargo test -- --ignored`.
+  #[tokio::test]
+  #[ignore]
+  async fn signs_browser_navigation_redirects_and_subresources() {
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let recorded = Arc::new(Mutex::new(Vec::<(Url, Vec<(String, String)>)>::new()));
+
+    let parse_req = |raw: &str| -> (String, Vec<(String, String)>) {
+      let mut lines = raw.split("\r\n");
+      let path = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+      let headers = lines
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| {
+          let (k, v) = l.split_once(':')?;
+          Some((k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect();
+      (path, headers)
+    };
+
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_origin = format!("http://{target_addr}");
+    let rec_target = Arc::clone(&recorded);
+    tokio::spawn(async move {
+      while let Ok((mut stream, _)) = target_listener.accept().await {
+        let rec = Arc::clone(&rec_target);
+        let origin = target_origin.clone();
+        tokio::spawn(async move {
+          let mut buf = [0u8; 8192];
+          let Ok(n) = stream.read(&mut buf).await else {
+            return;
+          };
+          if n == 0 {
+            return;
+          }
+          let (path, headers) = parse_req(&String::from_utf8_lossy(&buf[..n]));
+          if path.starts_with("/signed") {
+            let full = Url::parse(&format!("{origin}{path}")).unwrap();
+            rec.lock().unwrap().push((full, headers));
+          }
+          let resp = match path.as_str() {
+            "/signed-page" => {
+              let body = "<html><body><h1>Signed</h1><img src=\"/signed-img\"></body></html>";
+              format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+              )
+            }
+            "/signed-img" => {
+              "HTTP/1.1 302 Found\r\nLocation: /signed-cover\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string()
+            }
+            "/signed-cover" => {
+              "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string()
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+              .to_string(),
+          };
+          let _ = stream.write_all(resp.as_bytes()).await;
+        });
+      }
+    });
+
+    let start_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let start_addr = start_listener.local_addr().unwrap();
+    let start_origin = format!("http://{start_addr}");
+    let redirect_to = format!("http://{target_addr}/signed-page");
+    let rec_start = Arc::clone(&recorded);
+    tokio::spawn(async move {
+      while let Ok((mut stream, _)) = start_listener.accept().await {
+        let rec = Arc::clone(&rec_start);
+        let origin = start_origin.clone();
+        let location = redirect_to.clone();
+        tokio::spawn(async move {
+          let mut buf = [0u8; 8192];
+          let Ok(n) = stream.read(&mut buf).await else {
+            return;
+          };
+          if n == 0 {
+            return;
+          }
+          let (path, headers) = parse_req(&String::from_utf8_lossy(&buf[..n]));
+          if path == "/start" {
+            let full = Url::parse(&format!("{origin}{path}")).unwrap();
+            rec.lock().unwrap().push((full, headers));
+          }
+          let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          );
+          let _ = stream.write_all(resp.as_bytes()).await;
+        });
+      }
+    });
+
+    let auth = Arc::new(
+      WebBotAuth::new(
+        "https://api.chatseo.app",
+        crate::web_bot_auth::tests::TEST_PRIVATE_JWK,
+      )
+      .unwrap(),
+    );
+    let pool = BrowserPool::with_web_bot_auth(
+      NetworkPolicy::AllowPrivate,
+      "firecrawl-local-test",
+      2,
+      Some(auth),
+    )
+    .expect("a Chrome is installed");
+
+    let start_url = Url::parse(&format!("http://{start_addr}/start")).unwrap();
+    let ua = "ChatSEO/1.0 (+https://chatseo.app/bot)";
+    let rendered = pool
+      .render(
+        &start_url,
+        Some(ua),
+        Some("fr-FR"),
+        Duration::from_millis(200),
+        Duration::from_secs(20),
+        false,
+      )
+      .await
+      .unwrap();
+    pool.shutdown().await;
+
+    assert!(rendered.html.contains("Signed"), "{}", rendered.html);
+    let entries = recorded.lock().unwrap().clone();
+    let paths: Vec<String> = entries.iter().map(|(u, _)| u.path().to_string()).collect();
+    assert_eq!(
+      paths,
+      vec!["/start", "/signed-page", "/signed-img", "/signed-cover"]
+    );
+    let mut signatures = std::collections::HashSet::new();
+    for (url, headers) in &entries {
+      let sig = crate::web_bot_auth::tests::verify_request_headers(url, headers);
+      signatures.insert(sig);
+      assert!(
+        headers
+          .iter()
+          .any(|(k, v)| k.eq_ignore_ascii_case("user-agent") && v == ua),
+        "expected ChatSEO UA on {url}: {headers:?}"
+      );
+    }
+    assert_eq!(signatures.len(), 4);
   }
 }

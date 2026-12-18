@@ -12,6 +12,7 @@ use firecrawl_local::{
   login::{self, LoginSession},
   scrape::{BrowserMode, Engine, EngineConfig, ScrapeOptions},
   serve::{self, ServeConfig},
+  web_bot_auth::WebBotAuth,
 };
 
 // DOM-heavy work allocates and frees a lot; mimalloc is markedly faster at it
@@ -260,9 +261,20 @@ fn main() -> ExitCode {
   runtime.block_on(run(cli))
 }
 
+fn load_web_bot_auth() -> Result<Option<Arc<WebBotAuth>>, String> {
+  WebBotAuth::from_env().map(|opt| opt.map(Arc::new))
+}
+
 /// Engine for a person or agent on their own machine: private targets are
 /// reachable unless they ask otherwise.
 fn local_engine(public_only: bool, browser: BrowserMode) -> Option<Arc<Engine>> {
+  let web_bot_auth = match load_web_bot_auth() {
+    Ok(auth) => auth,
+    Err(e) => {
+      eprintln!("{e}");
+      return None;
+    }
+  };
   let policy = if public_only {
     NetworkPolicy::PublicOnly
   } else {
@@ -272,6 +284,7 @@ fn local_engine(public_only: bool, browser: BrowserMode) -> Option<Arc<Engine>> 
     policy,
     user_agent: std::env::var("FIRECRAWL_LOCAL_USER_AGENT").ok(),
     browser,
+    web_bot_auth,
   }) {
     Ok(e) => Some(Arc::new(e)),
     Err(e) => {
@@ -308,10 +321,18 @@ async fn run(cli: Cli) -> ExitCode {
       } else {
         NetworkPolicy::AllowPrivate
       };
+      let web_bot_auth = match load_web_bot_auth() {
+        Ok(auth) => auth,
+        Err(e) => {
+          eprintln!("{e}");
+          return ExitCode::FAILURE;
+        }
+      };
       let engine = match Engine::new(EngineConfig {
         policy,
         user_agent,
         browser,
+        web_bot_auth,
       }) {
         Ok(e) => Arc::new(e),
         Err(e) => {
@@ -657,10 +678,18 @@ async fn run(cli: Cli) -> ExitCode {
       } else {
         NetworkPolicy::PublicOnly
       };
+      let web_bot_auth = match load_web_bot_auth() {
+        Ok(auth) => auth,
+        Err(e) => {
+          eprintln!("{e}");
+          return ExitCode::FAILURE;
+        }
+      };
       let engine = match Engine::new(EngineConfig {
         policy,
         user_agent,
         browser,
+        web_bot_auth,
       }) {
         Ok(e) => Arc::new(e),
         Err(e) => {
